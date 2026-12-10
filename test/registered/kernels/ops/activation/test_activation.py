@@ -1,3 +1,4 @@
+import math
 import sys
 
 import pytest
@@ -7,6 +8,7 @@ import torch.nn.functional as F
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.activation.activation import (
     SUPPORTED_ACTIVATIONS,
+    new_gelu,
     relu2,
     run_activation,
     silu_and_mul_with_activation_rounding,
@@ -282,6 +284,92 @@ def test_relu2_out_param(dtype: torch.dtype, shape: tuple[int, ...]) -> None:
     expected = F.relu(x.float()).pow(2).to(dtype=dtype)
     atol, rtol = _tolerances(dtype)
     torch.testing.assert_close(out, expected, atol=atol, rtol=rtol)
+
+
+UNARY_TAIL_SHAPES = [
+    (0, 128),
+    (1,),
+    (15,),
+    (7, 19),
+    (3, 5, 17),
+]
+
+
+def _new_gelu_reference(x: torch.Tensor) -> torch.Tensor:
+    xf = x.float()
+    c = math.sqrt(2.0 / math.pi)
+    return (0.5 * xf * (1.0 + torch.tanh(c * (xf + 0.044715 * xf.pow(3.0))))).to(
+        dtype=x.dtype
+    )
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("shape", [*UNARY_SHAPES, *UNARY_TAIL_SHAPES])
+def test_new_gelu_correctness(dtype: torch.dtype, shape: tuple[int, ...]) -> None:
+    x = torch.randn(shape, dtype=dtype, device="cuda") * 3.0
+    out = new_gelu(x)
+    expected = _new_gelu_reference(x)
+    atol, rtol = (1e-6, 1e-4) if dtype == torch.float32 else _tolerances(dtype)
+    torch.testing.assert_close(out, expected, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("shape", [*UNARY_SHAPES, *UNARY_TAIL_SHAPES])
+def test_new_gelu_out_param(dtype: torch.dtype, shape: tuple[int, ...]) -> None:
+    x = torch.randn(shape, dtype=dtype, device="cuda") * 3.0
+    out = torch.empty(shape, dtype=dtype, device="cuda")
+    result = new_gelu(x, out)
+    assert result is out
+    expected = _new_gelu_reference(x)
+    atol, rtol = (1e-6, 1e-4) if dtype == torch.float32 else _tolerances(dtype)
+    torch.testing.assert_close(out, expected, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="CUDA NewGELU layer test")
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_new_gelu_layer_fallback_compile_and_cudagraph(dtype: torch.dtype) -> None:
+    from sglang.srt.layers.activation import NewGELU
+
+    layer = NewGELU()
+    atol, rtol = (1e-6, 1e-4) if dtype == torch.float32 else _tolerances(dtype)
+
+    # 1. Non-contiguous strided slice falls back cleanly; unaligned storage-offset
+    #    contiguous slice executes directly through the JIT kernel's unaligned path.
+    base = torch.randn((8, 256), dtype=dtype, device="cuda")
+    strided = base[:, ::2]
+    assert not strided.is_contiguous()
+    torch.testing.assert_close(
+        layer(strided), layer.forward_native(strided), atol=atol, rtol=rtol
+    )
+
+    unaligned = base.view(-1)[1 : 1 + 7 * 129].view(7, 129)
+    assert unaligned.is_contiguous() and unaligned.data_ptr() % 16 != 0
+    torch.testing.assert_close(
+        new_gelu(unaligned), _new_gelu_reference(unaligned), atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        layer(unaligned), _new_gelu_reference(unaligned), atol=atol, rtol=rtol
+    )
+
+    # 2. torch.compile(fullgraph=True) traces custom op without graph breaks.
+    x = torch.randn((33, 515), dtype=dtype, device="cuda")
+    compiled = torch.compile(layer, fullgraph=True)
+    torch.testing.assert_close(
+        compiled(x), _new_gelu_reference(x), atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        compiled(unaligned), _new_gelu_reference(unaligned), atol=atol, rtol=rtol
+    )
+
+    # 3. CUDAGraph capture and replay after in-place input mutation.
+    gx = torch.randn((64, 1024), dtype=dtype, device="cuda")
+    gout = layer(gx)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gout = layer(gx)
+    gx.neg_()
+    graph.replay()
+    torch.testing.assert_close(gout, _new_gelu_reference(gx), atol=atol, rtol=rtol)
 
 
 def test_relu2_negative_inputs_zeroed() -> None:

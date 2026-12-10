@@ -159,6 +159,28 @@ def situ_and_mul_masked_post_quant_mxfp4(
     impl(input, output, output_scale, masked_m, beta, linear_beta, topk, expected_m)
 
 
+def relu2(
+    input: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    fast_math: bool = True,
+) -> torch.Tensor:
+    from .activation import relu2 as impl
+
+    return impl(input, out, fast_math=fast_math)
+
+
+def new_gelu(
+    input: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    fast_math: Optional[bool] = None,
+) -> torch.Tensor:
+    from .activation import new_gelu as impl
+
+    return impl(input, out, fast_math=fast_math)
+
+
 __all__ = [
     "situ_and_mul",
     "situ_and_mul_masked",
@@ -166,6 +188,8 @@ __all__ = [
     "situ_and_mul_masked_post_quant_mxfp4",
     "SiluAndMulOp",
     "silu_and_mul",
+    "relu2",
+    "new_gelu",
 ]
 
 
@@ -245,6 +269,18 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+for _fn in ("relu2", "new_gelu"):
+    register_kernel(
+        KernelSpec(
+            op=f"activation.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.activation.activation:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
+            ),
+        )
+    )
+del _fn
 
 
 # MXFP8-quantizing SwiGLU producers; registered for inventory.
